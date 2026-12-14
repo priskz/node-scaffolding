@@ -23,9 +23,14 @@
 #
 # WHICH COMMITS
 # -------------
-# Those the pull request brings: its head's history less everything already on its base branch. History is not
-# backfilled, so the job runs only on pull requests into the branch agents open them against, never on a promotion,
-# which carries every commit since the last release.
+# Those the pull request brings: its head's history less everything already on its base branch. It runs on a pull
+# request into develop, where a project's agents open theirs, and into main, where a scaffold's agents open theirs
+# and a project's hotfix goes. One file serves both kinds of repository, byte for byte, so a copy can be compared
+# with zinniea's template (infra/ci/workflow-co-author-trailer.yml) and with every other copy.
+#
+# It skips a pull request whose head is stage or main: a promotion, or the main → develop sync that opens a release.
+# Each brings commits already released, and no refusal there could be put right, since a released branch's history
+# is never rewritten. History is not backfilled. A skipped job satisfies a required check.
 #
 # It fetches commits and nothing else (--filter=tree:0), into $RUNNER_TEMP, so it never touches the workspace the
 # other jobs check out into, and it reads each message with `git cat-file`, because `git log` in a bare repository
@@ -37,7 +42,7 @@ name: co-author trailer
 
 on:
   pull_request:
-    branches: [main]
+    branches: [develop, main]
 
 permissions:
   contents: read
@@ -47,6 +52,7 @@ jobs:
     # The job-level name is the check's name, the context branch protection requires. Without it the check
     # reports as the job ID.
     name: co-author trailer
+    if: github.event.pull_request.head.ref != 'stage' && github.event.pull_request.head.ref != 'main'
     runs-on: ${{ vars.ZINNIEA_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
