@@ -1,0 +1,136 @@
+# co-author trailer: every commit a pull request brings carries the per-agent Co-Authored-By trailer, and never
+# the harness default it replaces. DV-10, 2026-12-13, on the engineer's "agree with all 4" (decision
+# 2026-12-13_204301, answer 10).
+#
+# THE RULE IS ZINNIEA'S, COPIED
+# -----------------------------
+# zinniea's commit-msg hook (bin/hooks/commit-msg, Responsibility 3) refuses an agent's commit that lacks
+#
+#     Co-Authored-By: Zinniea (<agent>) - <Model> <ai.zinniea@gmail.com>
+#
+# and refuses it when the harness default, a co-author line holding <noreply@anthropic.com>, rides beside that
+# line, because the trailer REPLACES the default. The hook runs only in zinniea's own clones: it exits at once in
+# any other repository, so nothing refused the default here. Since 2026-11-13 it landed in nine of this fleet's
+# repositories (measured 2026-12-13). This job is the same refusal for every clone, read off the pull request.
+#
+# The two patterns in the check below are the hook's, character for character. Two things differ, and both are
+# what CI cannot know:
+#   - The hook refuses only when it resolves an agent. Here a commit is an agent's when it carries any co-author
+#     line at all. The engineer's own commits carry none, and they pass.
+#   - The hook requires the one agent it resolved. Here any agent name stands in for it.
+# So a commit is refused when it carries a co-author line and (1) none of its lines is the per-agent trailer, or
+# (2) the harness default rides beside it.
+#
+# WHICH COMMITS
+# -------------
+# Those the pull request brings: its head's history less everything already on its base branch. It runs on a pull
+# request into develop, where a project's agents open theirs, and into main, where a scaffold's agents open theirs
+# and a project's hotfix goes. One file serves both kinds of repository, byte for byte, so a copy can be compared
+# with zinniea's template (infra/ci/workflow-co-author-trailer.yml) and with every other copy.
+#
+# It skips a pull request whose head is stage or main: a promotion, or the main → develop sync that opens a release.
+# Each brings commits already released, and no refusal there could be put right, since a released branch's history
+# is never rewritten. History is not backfilled. A skipped job satisfies a required check.
+#
+# It fetches commits and nothing else (--filter=tree:0), into $RUNNER_TEMP, so it never touches the workspace the
+# other jobs check out into, and it reads each message with `git cat-file`, because `git log` in a bare repository
+# reads .mailmap from a tree this fetch left on GitHub.
+#
+# NO PATH FILTER, DELIBERATELY: a required check with a path filter deadlocks every pull request it skips.
+
+name: co-author trailer
+
+on:
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  co-author-trailer:
+    # The job-level name is the check's name, the context branch protection requires. Without it the check
+    # reports as the job ID.
+    name: co-author trailer
+    if: github.event.pull_request.head.ref != 'stage' && github.event.pull_request.head.ref != 'main'
+    runs-on: ${{ vars.ZINNIEA_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Fetch the pull request's commits, and no files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/co-author-trailer"
+          rm -rf "$dir"
+          git init --quiet --bare "$dir"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -C "$dir" -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --quiet --no-tags --filter=tree:0 \
+            "https://github.com/${REPO}.git" "+refs/heads/${BASE_REF}:refs/check/base" "+${HEAD_SHA}:refs/check/head"
+          echo "base ${BASE_REF} at $(git -C "$dir" rev-parse refs/check/base), head at $(git -C "$dir" rev-parse refs/check/head)"
+
+      - name: Every commit's co-author lines
+        env:
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          # >>> co-author-trailer check
+          set -euo pipefail
+          cd "${CHECK_GIT_DIR:-$RUNNER_TEMP/co-author-trailer}"
+
+          # bin/hooks/commit-msg, Responsibility 3: the key in any case, a bracket per letter, so ONLY the key is
+          # case-blind and the rest must read as the canon writes it (GitHub's squash writes `Co-authored-by:`).
+          _co_key='^[Cc][Oo]-[Aa][Uu][Tt][Hh][Oo][Rr][Ee][Dd]-[Bb][Yy]:'
+          # The hook splices in the agent it resolved, escaped. CI cannot know the agent, so any name stands in.
+          _agent_ere='[^()[:space:]]+'
+          canonical_ere="${_co_key} Zinniea \(${_agent_ere}\)"' - [^<>[:space:]][^<>]* <ai\.zinniea@gmail\.com>[[:space:]]*$'
+          harness_ere="${_co_key}"'.*<noreply@anthropic\.com>'
+
+          commits=$(git rev-list --reverse refs/check/base..refs/check/head)
+          read_count=$(printf '%s' "$commits" | grep -c . || true)
+          echo "The pull request says it brings ${PR_COMMITS:-an unknown number of} commits, and base..head holds ${read_count}."
+          if [ "$read_count" -eq 0 ]; then
+            if [ "${PR_COMMITS:-0}" -gt 0 ]; then
+              echo "::error title=co-author trailer::read 0 commits where the pull request says ${PR_COMMITS}, so nothing was checked"
+              exit 2
+            fi
+            echo "No commit to read: the head adds nothing to the base."
+            exit 0
+          fi
+
+          refused=0
+          while IFS= read -r sha; do
+            message=$(git cat-file commit "$sha" | sed '1,/^$/d')
+            subject=$(printf '%s\n' "$message" | sed -n '1p')
+            co_lines=$(printf '%s\n' "$message" | grep -E "$_co_key" || true)
+            if [ -z "$co_lines" ]; then
+              echo "pass    ${sha:0:12}  no co-author line, as the engineer's own commits carry none: ${subject}"
+              continue
+            fi
+            canonical=$(printf '%s\n' "$co_lines" | grep -E "$canonical_ere" || true)
+            harness=$(printf '%s\n' "$co_lines" | grep -E "$harness_ere" || true)
+            if [ -n "$canonical" ] && [ -z "$harness" ]; then
+              echo "pass    ${sha:0:12}  carries the per-agent trailer: ${subject}"
+              continue
+            fi
+            refused=$((refused + 1))
+            if [ -z "$canonical" ]; then
+              why="carries no per-agent trailer, Co-Authored-By: Zinniea (<agent>) - <Model> <ai.zinniea@gmail.com>, as a line of its own"
+            else
+              why="carries the harness default beside the per-agent trailer, which replaces it"
+            fi
+            echo "REFUSED ${sha:0:12}  ${subject}"
+            echo "          It ${why}. Its co-author lines:"
+            printf '%s\n' "$co_lines" | sed 's/^/            /'
+            echo "::error title=co-author trailer refused ${sha:0:12}::${subject} - it ${why}"
+          done <<< "$commits"
+
+          if [ "$refused" -gt 0 ]; then
+            echo "${refused} of ${read_count} commits refused. Amend each with the per-agent trailer alone, then push."
+            exit 1
+          fi
+          echo "All ${read_count} commits pass."
+          # <<< co-author-trailer check
